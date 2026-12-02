@@ -109,17 +109,39 @@
       }
 
       load();
-      setInterval(load, 30000);
+      setInterval(load, 60000);
 
       // Optional SSE transport (config ui.transport: sse).
       var cards = document.getElementById("cards");
+
+      // The map keeps its 30 s fallback poll, but a sample that just landed
+      // should reach it right away. The cards poll sees the new FGPI row
+      // first, so it announces the change and the map partial re-fetches on
+      // the event. The layer still travels in the map's own poll URL, so the
+      // dropdown selection is never clobbered.
+      var seenFgpiId = null;
+      function announceNewData() {
+        var marker = cards && cards.querySelector("[data-fgpi-id]");
+        var id = marker ? marker.getAttribute("data-fgpi-id") : "";
+        if (!id || id === seenFgpiId) return;
+        seenFgpiId = id;
+        document.body.dispatchEvent(new CustomEvent("newdata"));
+      }
+      document.body.addEventListener("htmx:afterSwap", function (event) {
+        if (event.target && event.target.id === "cards") announceNewData();
+      });
+      document.body.addEventListener("newdata", load);
+
       var sseUrl = cards && cards.getAttribute("data-sse");
       if (sseUrl && window.EventSource) {
         cards.removeAttribute("hx-trigger");
         cards.removeAttribute("hx-get");
         var source = new EventSource(sseUrl);
         source.onmessage = function (event) {
-          if (event.data) { cards.innerHTML = event.data; }
+          if (event.data) {
+            cards.innerHTML = event.data;
+            announceNewData();
+          }
         };
         source.onerror = function () {
           // Network dropped: fall back to polling rather than showing stale data.

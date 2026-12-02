@@ -1,6 +1,7 @@
 {% set d = latest %}
 {% if oob %}<span id="updated" hx-swap-oob="true">{{ updated }}</span>{% endif %}
-<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-4"
+     data-fgpi-id="{{ d.fgpi_id if d.has_data and d.fgpi_id is defined else '' }}">
   <article class="rounded-2xl shadow-sm bg-white p-4 ring-2 ring-slate-200">
     <div class="flex items-center justify-between">
       <h2 class="text-sm font-medium text-slate-500">Temperature</h2>

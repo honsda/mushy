@@ -64,7 +64,9 @@ python scripts/train_species.py      # offline, dev machine only
 - Frontend budget: <100 KB transferred (currently ~58 KB gzipped + one map).
 - Sensors fail open: `read_lux()` returns `-1.0`; sampler logs and skips.
 - Partials poll independently (5 s cards / 10 s species / 30 s map); never
-  reload the whole document. The map layer travels in the poll URL, because
+  reload the whole document. The map poll is a fallback: the cards partial
+  announces each new FGPI row and the map refreshes on that event. The map
+  layer travels in the poll URL, because
   htmx inherits `hx-vals` from ancestors and would clobber the dropdown.
 - Adding a map layer = one entry in `app/spatial/layers.py`; nothing else changes.
 - Writes need the bearer token when configured; reads stay open on the LAN.

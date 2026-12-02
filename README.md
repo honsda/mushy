@@ -217,6 +217,7 @@ when ADDR is tied high) and `raspi-gpio get 2-3` (`func=ALT0` = I2C live).
 | `spatial.window_hours` | `6` | data window used for the map |
 | `server.host`, `server.port` | `0.0.0.0`, `5000` | Flask bind address |
 | `sensors.temp_offset`, `humidity_offset`, `lux_scale` | `0.0`, `0.0`, `1.0` | calibration, see [docs/calibration.md](docs/calibration.md) |
+| `sensors.simulate_nodes` | generated (3 sites) | explicit bench sites; `--simulate-nodes N` / `FUNGI_SIMULATE_NODES` overrides, `0` = single node |
 | `species.mode` | `auto` | `auto` = RF if joblib exists, else parametric |
 | `species.region` | `east_java` | applies `species_curves_indonesia.json` |
 | `species.model_path` | `""` | explicit joblib (repo-relative or absolute); empty = `species_rf_east_java.joblib` if present |
@@ -262,6 +263,12 @@ python -m app.server
 
 `--simulate` is equivalent to the environment variable; `--mobile` random-walks
 the node coordinates so the heatmap has spatial variation to interpolate.
+A simulation run samples several synthetic sites per cycle by default — 3
+unless `sensors.simulate_nodes` lists explicit ones, or `--simulate-nodes N`
+/ `FUNGI_SIMULATE_NODES` says otherwise (`0` = single node, as before). Nothing
+is hard-coded in the config, so the same command works on any checkout or
+machine; the generated sites differ in temperature, humidity, lux and position,
+and their values come from the generator, not from `docs/calibration.md`.
 A simulated run logs as `node_id=sim-01` (unless `--node-id`/`FUNGI_NODE_ID`
 says otherwise), so a bench loop left running next to the systemd sampler can
 never mix synthetic rows into the real node's series.
@@ -416,7 +423,7 @@ HTMX partially refreshes each panel independently:
 |---|---|---|
 | Cards | `/partials/cards` | `every 5s` |
 | Species | `/partials/species` | `every 10s` |
-| Map | `/partials/heatmap?layer=<key>` | `every 30s` + `change` on the dropdown |
+| Map | `/partials/heatmap?layer=<key>` | `every 30s` (fallback) + `newdata` (new sample) + `change` on the dropdown |
 | Chart | `/api/series` (fetch) | `every 30s` |
 
 No full-page reloads and no SPA framework. Chart refreshes share the same data

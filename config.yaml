@@ -8,6 +8,26 @@ sensors:
   temp_offset: 0.0       # +0.4 if the DHT22 reads 0.4 C low
   humidity_offset: 0.0   # -2.0 if it reads 2 %RH high
   lux_scale: 1.0         # BH1750 glass-window correction factor
+  # Optional explicit bench sites (used only with `simulate: true`). With no
+  # entries, a simulated run generates 3 sites automatically; `--simulate-nodes
+  # 0` restores the old single-node behaviour. `wobble` scales the slow drift.
+  simulate_nodes:
+    - id: sim-warm
+      position: [2.0, 2.0]
+      temperature: 27.0
+      humidity: 74.0
+      lux: 300.0
+    - id: sim-damp
+      position: [8.0, 6.0]
+      temperature: 19.5
+      humidity: 93.0
+      lux: 25.0
+    - id: sim-cool
+      position: [5.0, 3.0]
+      temperature: 15.0
+      humidity: 82.0
+      lux: 60.0
+      wobble: 0.5
 sampling:
   interval_seconds: 30
 fgpi:
