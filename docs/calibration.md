@@ -8,14 +8,43 @@ All corrections live in `config.yaml`:
 
 ```yaml
 sensors:
-  temp_offset: 0.0        # °C added to every reading
-  humidity_offset: 0.0    # %RH added to every reading
+  temp_offset: 0.0        # °C: sensor minus ambient (negative if it runs hot)
+  humidity_offset: 0.0    # %RH: additive trim applied *after* the Magnus step
   lux_scale: 1.0          # multiplier for the BH1750
+  calibration:            # optional per-node overrides, keyed by node_id
+    sim-damp:
+      temp_offset: -1.5
+      rh_offset: 0.0
 ```
 
-`app/sensors/__init__.py:apply_calibration()` applies them in the sampler and
-clamps the result to the physical range, so a bad offset cannot push humidity
-to 103 %RH or lux negative.
+## How the correction is applied
+
+`app/sensors/calibration.py:correct(T, RH, node_id)` does two things, in order:
+
+1. **Temperature**: `T_true = T_sensor + temp_offset`, clamped to −40…80 °C.
+2. **Humidity (Magnus)**: the DHT22 reports RH at its *own* temperature. The
+   correction re-derives RH at the true temperature while conserving absolute
+   humidity:
+
+   ```
+   es(T)   = 6.112 · exp(17.62·T / (243.12 + T))      # hPa
+   RH_true = RH_measured · es(T_sensor) / es(T_true) + rh_offset
+   ```
+
+   A sensor sitting 2 °C hot in an enclosure reads air that is drier than the
+   colony sees; correcting the temperature raises the reported RH back to
+   ambient (roughly +1.5 %RH per °C near 25 °C). That is why `temp_offset` is
+   not just an additive temperature shift.
+
+`rh_offset` is a last-resort additive trim for a residual salt-jar error; leave
+it at 0 unless a jar still disagrees after the temperature correction.
+
+`app/sensors/__init__.py:apply_calibration()` calls this once per sample in the
+sampler and in `/api/ingest`, and clamps the result to the physical range, so a
+bad offset cannot push humidity to 103 %RH or lux negative. **Stored readings
+are already corrected** — FGPI, species inference, the temporal features and the
+dashboard all consume the same corrected row, and nothing re-applies the
+correction downstream.
 
 ## 1. Temperature — ice bath
 
@@ -44,9 +73,14 @@ Needs: an airtight jar, table salt, distilled water, the DHT22.
 4. Sodium chloride holds **75.3 %RH at 25 °C** (74.9 % at 20 °C, 75.7 % at
    30 °C). Read `RH_measured`, then `humidity_offset = 75.3 − RH_measured`.
 
-Magnesium chloride (33 %RH) or potassium chloride (84 %RH) are alternatives if
-the sensor is badly off; one salt at 75 %RH is enough for a sensor used in the
-40–90 %RH band where FGPI's `f_RH` responds.
+Magnesium chloride (**33 %RH**) or potassium chloride (**84 %RH**) are the
+alternatives the upgrade standard calls for. Use two jars when you can: 33 %RH
+catches a sensor that is compressed at the dry end, 84 %RH catches one that
+saturates early — the 40–90 %RH band is exactly where FGPI's `f_RH` responds, so
+an error at either end matters more than one in the middle.
+
+The jar is at ambient temperature and the sensor is at the same temperature, so
+the Magnus step is a no-op here and the number you compute is a true offset.
 
 ## 3. Light — dark box
 
@@ -65,18 +99,23 @@ checking for a window, a gap in the enclosure, or a saturated sensor.
 ## 4. Apply and verify
 
 ```bash
-nano config.yaml            # set the three numbers
+nano config.yaml            # set the offsets (global and/or per node)
 sudo systemctl restart fungi-server fungi-sampler
 python scripts/sample_loop.py --once
 curl -s http://localhost:5000/api/latest | python -m json.tool
 ```
 
-Confirm the reading moved by the amount you intended, not more. The sampler
-logs both raw and calibrated values at DEBUG level:
+Confirm the reading moved by the amount you intended, not more. With a
+non-zero offset the sampler logs raw and calibrated values at DEBUG level:
 
 ```bash
-journalctl -u fungi-sampler -f
+journalctl -u fungi-sampler -f | grep calibrated
+# calibrated node sim-damp: T 27.00 -> 25.00 C, RH 60.0 -> 64.6 %
 ```
+
+A node that pushes to `POST /api/ingest` is calibrated by the server with the
+same function and its own `sensors.calibration.<node_id>` entry, so a remote
+sensor does not need local correction code.
 
 ## 5. What calibration cannot fix
 

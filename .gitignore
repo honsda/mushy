@@ -13,3 +13,16 @@ fungi.db-shm
 fungi.db.bak
 logs/*.txt
 static/map-*.png
+
+# Runtime output and local artifacts
+backups/
+logs/
+*.joblib
+*.min.joblib
+
+# Editor / OS noise (including the stray `nul` file Windows redirects create)
+nul
+*.orig
+*.rej
+.mypy_cache/
+.ruff_cache/

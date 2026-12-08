@@ -33,15 +33,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import load_config, simulation_enabled  # noqa: E402
-from app.db import (  # noqa: E402
-    init_db,
-    insert_fgpi,
-    insert_reading,
-    insert_species_predictions,
-)
-from app.models.fgpi import compute_fgpi  # noqa: E402
-from app.models.species import predict_species  # noqa: E402
-from app.sensors import apply_calibration  # noqa: E402
+from app.db import init_db  # noqa: E402
+from app.pipeline import ingest_sample  # noqa: E402
 from app.sensors.dht22 import SensorError, read_temperature_humidity  # noqa: E402
 from app.sensors.light import read_lux  # noqa: E402
 
@@ -201,17 +194,35 @@ def sample_once(
         lux = read_lux()
 
     ts = int(time.time())
-    temperature, humidity, lux = apply_calibration(
-        cfg, reading["temperature"], reading["humidity"], lux
-    )
-
-    score, risk = compute_fgpi(temperature, humidity, lux)
-    species = predict_species(temperature, humidity, lux)
-
     x, y = (position if position is not None else (None, None))
-    reading_id = insert_reading(ts, x, y, node_id, temperature, humidity, lux)
-    fgpi_id = insert_fgpi(reading_id, ts, score, risk)
-    insert_species_predictions(fgpi_id, species)
+
+    # Same pipeline as the web ingest and the dashboard simulator: calibrate,
+    # store, build history, score FGPI and species. `calibrate=True` here so the
+    # correction happens in exactly one place.
+    result = ingest_sample(
+        cfg,
+        reading["temperature"],
+        reading["humidity"],
+        lux,
+        ts=ts,
+        x=x,
+        y=y,
+        node_id=node_id,
+    )
+    if (result["temperature"], result["humidity"]) != (
+        reading["temperature"],
+        reading["humidity"],
+    ):
+        # Visible with `journalctl -u fungi-sampler` at debug level: raw in,
+        # corrected out, so a mistyped offset is obvious.
+        log.debug(
+            "calibrated node %s: T %.2f -> %.2f C, RH %.1f -> %.1f %%",
+            node_id,
+            reading["temperature"],
+            result["temperature"],
+            reading["humidity"],
+            result["humidity"],
+        )
 
     # Alert from the process that measured it, so a restarted web server cannot
     # swallow a critical event. maybe_alert() never raises.
@@ -220,28 +231,29 @@ def sample_once(
 
         maybe_alert(
             {
-                "fgpi": score,
-                "risk_class": risk,
-                "temperature": temperature,
-                "humidity": humidity,
+                "fgpi": result["fgpi"],
+                "risk_class": result["risk_class"],
+                "temperature": result["temperature"],
+                "humidity": result["humidity"],
                 "node_id": node_id,
-                "ts": ts,
+                "ts": result["ts"],
             },
             cfg,
         )
     except Exception:
         log.exception("alert dispatch failed")
 
+    species = result["species"]
     return {
-        "ts": ts,
-        "reading_id": reading_id,
-        "fgpi_id": fgpi_id,
+        "ts": result["ts"],
+        "reading_id": result["reading_id"],
+        "fgpi_id": result["fgpi_id"],
         "node_id": node_id,
-        "temperature": temperature,
-        "humidity": humidity,
-        "lux": lux,
-        "fgpi": score,
-        "risk_class": risk,
+        "temperature": result["temperature"],
+        "humidity": result["humidity"],
+        "lux": result["lux"],
+        "fgpi": result["fgpi"],
+        "risk_class": result["risk_class"],
         "top_species": species[0]["species"] if species else None,
     }
 

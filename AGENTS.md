@@ -7,7 +7,7 @@ training, BT PAN. Load only the section you need.
 ## Token discipline (keeps quality, cuts cost)
 
 1. **Verify, don't narrate.** `python scripts/verify.py` is the whole §15 gate
-   (20 checks, ~20 s). Paste its output instead of hand-running curls.
+   (21 checks, ~20 s). Paste its output instead of hand-running curls.
 2. **Grep before you read.** `rg -n "pattern" app/` beats opening whole files.
    Only read a file when you are about to edit it, and read the region you edit.
 3. **One edit call per file.** Batch all changes to a file into a single `edit`
@@ -44,8 +44,8 @@ training, BT PAN. Load only the section you need.
 ## Commands
 
 ```bash
-python scripts/verify.py -v          # full acceptance gate (20 checks)
-python -m pytest tests -q            # 52 unit/API tests, throwaway DB
+python scripts/verify.py -v          # full acceptance gate (21 checks)
+python -m pytest tests -q            # 103 unit/API tests, throwaway DB
 python -m pytest tests -q            # unit/API tests, no hardware
 python scripts/check_budget.py       # advisory RSS/latency/asset budget
 python scripts/db_maintenance.py --prune-days 90 --backup backups --vacuum

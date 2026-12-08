@@ -1,13 +1,22 @@
 sensors:
-  dht22_pin: 4
+  dht22_pin: 17        # BCM17 = physical pin 11 (data moved from BCM4/pin 7)
   light_driver: bh1750   # bh1750 | mcp3008
   i2c_bus: 1
   # Bench/CI only. Set true (or FUNGI_SIMULATE=1) when no hardware is attached.
   simulate: false
   # Calibration offsets applied to every sample (see docs/calibration.md).
-  temp_offset: 0.0       # +0.4 if the DHT22 reads 0.4 C low
-  humidity_offset: 0.0   # -2.0 if it reads 2 %RH high
+  # Temperature and humidity go through the Magnus correction: the offset is
+  # the sensor-vs-ambient temperature bias, and RH is re-derived at the true
+  # temperature, so a warm enclosure no longer reads artificially dry.
+  temp_offset: 0.0       # -2.0 if the DHT22 runs 2 C hotter than the air
+  humidity_offset: 0.0   # additive trim after Magnus, if a salt jar still disagrees
   lux_scale: 1.0         # BH1750 glass-window correction factor
+  # Per-node overrides. Keys are the node_id the sampler sends; `default`
+  # applies to nodes without their own entry.
+  calibration: {}
+  #  sim-damp:
+  #    temp_offset: -1.5
+  #    rh_offset: 0.0
   # Optional explicit bench sites (used only with `simulate: true`). With no
   # entries, a simulated run generates 3 sites automatically; `--simulate-nodes
   # 0` restores the old single-node behaviour. `wobble` scales the slow drift.
@@ -37,6 +46,19 @@ fgpi:
   # literal spec section 8 ramp (0 below 60, 1 above 80).
   humidity_curve: smooth   # smooth | spec
   humidity_range: [40.0, 90.0]  # %RH: 0 below, 1 above (smooth only)
+  # Bounded momentum: FGPI x (1 + clamp(k * RH_slope_60 * 3600, -0.10, +0.10)).
+  # 0.02 is the documented default (a 5 %RH/h trend moves the score by 3.6 %);
+  # 0.0 disables it and restores the literal section 8 number.
+  momentum_k: 0.02
+features:
+  # Temporal feature engineering for species inference (app/models/features.py).
+  # enabled: callers build history for each new reading. Models trained on the
+  # 3 raw columns keep working; a model trained on the temporal vector uses it.
+  enabled: true
+  lookback_readings: 120      # 60 min of slope context at a 30 s cadence
+  rh_threshold: 80.0          # %RH for the time-of-wetness fractions
+  cumulative_window_days: 7   # rolling window for the exposure fractions/means
+  max_gap_seconds: 300        # downtime is not exposure: cap one interval
 spatial:
   x_max: 10.0
   y_max: 8.0
@@ -56,6 +78,12 @@ server:
     auth_reads: false            # true = token needed for /api/* and /partials/*
     ingest_rate_limit_seconds: 5 # one sample per node per window
     allow_dashboard_labels: true # same-origin browser may POST labels
+    allow_dashboard_simulation: true  # same-origin browser may drive the simulator
+simulation:
+  # Dashboard-only. The run flag is in-memory (a restart returns to real-sensor
+  # mode); the nodes themselves live in the `sim_nodes` table.
+  interval_seconds: 5   # demo cadence, independent of sampling.interval_seconds
+  max_nodes: 8
 species:
   mode: auto             # auto = ml if model exists else parametric
   region: east_java      # default | east_java (regional curve overlay)

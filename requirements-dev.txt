@@ -2,3 +2,10 @@
 
 # Dev/CI only (not needed on the Pi at runtime).
 pytest>=8.0
+
+# Optional trainers for `scripts/train_species.py --model ...`. Both are
+# optional by design: without them the script prints a warning and trains a
+# RandomForest, which is the guaranteed path on the Pi. Install them on the
+# dev machine to try the boosted backends.
+lightgbm>=4.3
+xgboost>=2.1

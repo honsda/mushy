@@ -1,0 +1,109 @@
+{# Dashboard simulation panel.
+
+   Only the node table polls (partials/simulation_table.html). The form and the
+   toggle sit outside that region, so a 5 s refresh can no longer wipe what you
+   are typing or steal a click. #}
+{% if oob %}
+<span id="sim-badge" hx-swap-oob="true">{% if simulation.enabled %}<span class="rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-white shadow-sm">simulation</span>{% endif %}</span>
+{% endif %}
+<div id="simulation-panel"
+     class="rounded-2xl shadow-sm bg-white p-4 mt-4{% if simulation.enabled %} ring-2 ring-amber-400{% endif %}">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <h2 class="font-semibold">Simulation</h2>
+      {% if simulation.enabled %}
+      <span class="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+        on &middot; synthetic data
+      </span>
+      {% else %}
+      <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">off</span>
+      {% endif %}
+    </div>
+    <div class="flex items-center gap-3">
+      <span class="text-xs text-slate-500">
+        {{ simulation.nodes|length }}/{{ simulation.max_nodes }} nodes &middot;
+        {{ '%.0f'|format(simulation.interval_seconds) }} s &middot; resets on restart
+      </span>
+      <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700"
+             title="Feed synthetic readings through the real predictor">
+        <span>{{ 'Stop' if simulation.enabled else 'Start' }}</span>
+        <input type="checkbox" class="peer sr-only" {% if simulation.enabled %}checked{% endif %}
+               hx-post="{{ url_for('api_simulation_toggle') }}"
+               hx-vals='{"enabled": "{{ 'false' if simulation.enabled else 'true' }}"}'
+               hx-target="#simulation-panel"
+               hx-swap="outerHTML">
+        <span class="relative h-5 w-9 rounded-full bg-slate-300 transition peer-checked:bg-amber-500
+                     after:absolute after:left-0.5 after:top-0.5 after:h-4 after:w-4 after:rounded-full
+                     after:bg-white after:transition peer-checked:after:translate-x-4"></span>
+      </label>
+    </div>
+  </div>
+
+  {% if simulation.enabled %}
+  <p class="mt-2 text-xs text-amber-800">
+    Synthetic readings are being written every {{ '%.0f'|format(simulation.interval_seconds) }} s and
+    scored by the deployment's own predictor (FGPI, species ranking, confidence). Nothing here is a
+    measurement, and simulated rows are excluded from training unless you pass <code>--include-sim</code>.
+  </p>
+  {% else %}
+  <p class="mt-2 text-xs text-slate-500">
+    Configure nodes now and start when ready. While off, nothing is written. Predictions come from
+    the live predictor &mdash; not from a separate demo model.
+  </p>
+  {% endif %}
+
+  {% if cfg.sensors.simulate %}
+  <p class="mt-2 rounded bg-red-50 px-2 py-1 text-xs text-red-700">
+    <strong>Heads-up:</strong> <code>sensors.simulate</code> is true, so the sampler daemon is also
+    writing synthetic samples. Stop it (<code>systemctl stop fungi-sampler</code>) before starting
+    this simulator, or the two streams will interleave.
+  </p>
+  {% endif %}
+
+  <form class="mt-3 grid grid-cols-2 gap-2 md:grid-cols-7"
+        hx-post="{{ url_for('api_simulation_node_save') }}"
+        hx-target="#simulation-panel"
+        hx-swap="outerHTML"
+        hx-disabled-elt="find button[type='submit']">
+    <label class="text-[11px] text-slate-600">node
+      <input name="node_id" required maxlength="28" placeholder="warm"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <label class="text-[11px] text-slate-600">x (m)
+      <input name="x" type="number" step="0.1" min="0" max="{{ cfg.spatial.x_max }}"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <label class="text-[11px] text-slate-600">y (m)
+      <input name="y" type="number" step="0.1" min="0" max="{{ cfg.spatial.y_max }}"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <label class="text-[11px] text-slate-600">T &deg;C
+      <input name="temperature" type="number" step="0.1" min="-40" max="80" required value="24"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <label class="text-[11px] text-slate-600">RH %
+      <input name="humidity" type="number" step="0.1" min="0" max="100" required value="88"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <label class="text-[11px] text-slate-600">lux
+      <input name="lux" type="number" step="1" min="0" value="120"
+             class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+    </label>
+    <div class="flex items-end gap-2">
+      <label class="flex-1 text-[11px] text-slate-600">wobble
+        <input name="wobble" type="number" step="0.1" min="0" max="3" value="0"
+               class="mt-0.5 w-full rounded border border-slate-300 px-2 py-1 text-sm">
+      </label>
+      <button type="submit"
+              class="rounded bg-emerald-600 px-3 py-1 text-sm font-medium text-white hover:bg-emerald-700">
+        Save
+      </button>
+    </div>
+  </form>
+  <p class="mt-1 text-[11px] text-slate-500">
+    Saving an existing node updates it. <code>wobble 0</code> holds the values exactly; 0.1&ndash;3
+    adds a slow drift so the temporal features have something to see.
+  </p>
+
+  {% include "partials/simulation_table.html" %}
+</div>

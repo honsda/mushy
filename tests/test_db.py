@@ -67,6 +67,18 @@ def test_prune_removes_children_and_keeps_recent(fresh_db):
     assert len(fresh_db.latest_window(365 * 86400)) == 1
 
 
+def test_node_status_lists_old_nodes(fresh_db):
+    """A quiet node is still a node; age only changes its colour."""
+    now = int(time.time())
+    fresh_db.insert_reading(now - 11 * 86400, 1.0, 1.0, "quiet", 22.0, 80.0, 10.0)
+    fresh_db.insert_reading(now - 40 * 86400, 2.0, 2.0, "ancient", 22.0, 80.0, 10.0)
+
+    nodes = {row["node_id"]: row for row in fresh_db.node_status(30)}
+    assert "quiet" in nodes, "a node silent for 11 days must still be listed"
+    assert nodes["quiet"]["status"] == "red"
+    assert "ancient" not in nodes, "the listing window is a backstop, not infinite"
+
+
 def test_node_status_marks_staleness(fresh_db):
     now = int(time.time())
     fresh_db.insert_reading(now, 1.0, 1.0, "fresh", 22.0, 80.0, 10.0)

@@ -157,3 +157,65 @@ def validate_label(data) -> dict:
         "operator": operator,
         "image_path": image_path or None,
     }
+
+
+def validate_sim_node(data, spatial: dict | None = None) -> dict:
+    """Normalise one dashboard simulation node.
+
+    Ids are forced into the `sim-` namespace: the prefix is what marks rows as
+    synthetic, and training skips it by default. A name that already starts
+    with it is kept, anything else is prefixed, so the operator types "warm"
+    and the node becomes "sim-warm".
+    """
+    if not isinstance(data, dict):
+        raise ValidationError("JSON object required")
+    spatial = spatial or {}
+    x_max = float(spatial.get("x_max", 10.0))
+    y_max = float(spatial.get("y_max", 8.0))
+
+    raw_id = " ".join(str(data.get("node_id") or data.get("id") or "").split())
+    if not raw_id:
+        raise ValidationError("node_id is required")
+    node_id = raw_id if raw_id.startswith("sim-") else f"sim-{raw_id}"
+    if len(node_id) > 32:
+        raise ValidationError("node_id must be at most 32 characters including 'sim-'")
+    if not NODE_ID_RE.match(node_id):
+        raise ValidationError("node_id may only contain letters, digits, - and _")
+
+    temperature = _number(
+        data.get("temperature", data.get("T")), "temperature", *TEMPERATURE_RANGE
+    )
+    humidity = _number(data.get("humidity", data.get("RH")), "humidity", *HUMIDITY_RANGE)
+    lux = _optional_number(data.get("lux", data.get("L")), "lux", 0.0, LUX_MAX) or 0.0
+    x = _optional_number(data.get("x"), "x", 0.0, x_max)
+    y = _optional_number(data.get("y"), "y", 0.0, y_max)
+
+    wobble_raw = data.get("wobble", 0.0)
+    if wobble_raw in (None, ""):
+        wobble = 0.0
+    else:
+        try:
+            wobble = float(wobble_raw)
+        except (TypeError, ValueError):
+            raise ValidationError("wobble must be a number") from None
+        if wobble != wobble:
+            raise ValidationError("wobble must be a number")
+    if not (0.0 <= wobble <= 3.0):
+        raise ValidationError("wobble outside 0..3")
+
+    enabled = data.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        enabled = bool(enabled)
+
+    return {
+        "node_id": node_id,
+        "temperature": temperature,
+        "humidity": humidity,
+        "lux": lux,
+        "x": x,
+        "y": y,
+        "wobble": wobble,
+        "enabled": enabled,
+    }

@@ -26,6 +26,7 @@ from flask import (
 from werkzeug.security import safe_join
 
 import app.db as db
+import app.simulation as simulation
 from app import STATIC_DIR, TEMPLATE_DIR, load_config
 from app.alerts import maybe_alert
 from app.models.fgpi import compute_fgpi
@@ -35,7 +36,13 @@ from app.models.species import (
     curve_names,
     predict_species,
 )
-from app.schemas import ValidationError, validate_label, validate_reading
+from app.pipeline import ingest_sample
+from app.schemas import (
+    ValidationError,
+    validate_label,
+    validate_reading,
+    validate_sim_node,
+)
 from app.spatial.heatmap import render_layer_png
 from app.spatial.interpolate import grid_data, grid_values
 from app.spatial.layers import DEFAULT_LAYER, LAYERS, get_layer, layer_keys
@@ -394,6 +401,7 @@ def create_app(config_path: str | None = None) -> Flask:
             "nodes": db.node_status(interval),
             "interval_seconds": interval,
             "label_token": _label_token(),
+            "simulation": simulation.state(cfg),
         }
 
     # ------------------------------------------------------------- static files
@@ -554,28 +562,28 @@ def create_app(config_path: str | None = None) -> Flask:
             return response
         ingest_hits[node_id] = now
 
-        temperature = payload["temperature"]
-        humidity = payload["humidity"]
-        lux = payload["lux"]
-        ts = payload["ts"]
-
-        score, cls = compute_fgpi(temperature, humidity, lux)
-        preds = predict_species(temperature, humidity, lux)
-
-        reading_id = db.insert_reading(
-            ts, payload["x"], payload["y"], node_id, temperature, humidity, lux
+        # One ingest path for the sampler, this route and the simulator: the
+        # same calibration, feature build, FGPI and species inference. Alert
+        # dispatch stays here because a demo must never page anyone.
+        result = ingest_sample(
+            cfg,
+            payload["temperature"],
+            payload["humidity"],
+            payload["lux"],
+            ts=payload["ts"],
+            x=payload["x"],
+            y=payload["y"],
+            node_id=node_id,
         )
-        fgpi_id = db.insert_fgpi(reading_id, ts, score, cls)
-        db.insert_species_predictions(fgpi_id, preds)
         try:
             maybe_alert(
                 {
-                    "fgpi": score,
-                    "risk_class": cls,
-                    "temperature": temperature,
-                    "humidity": humidity,
+                    "fgpi": result["fgpi"],
+                    "risk_class": result["risk_class"],
+                    "temperature": result["temperature"],
+                    "humidity": result["humidity"],
                     "node_id": node_id,
-                    "ts": ts,
+                    "ts": result["ts"],
                 },
                 cfg,
             )
@@ -585,12 +593,12 @@ def create_app(config_path: str | None = None) -> Flask:
             jsonify(
                 {
                     "ok": True,
-                    "reading_id": reading_id,
-                    "fgpi_id": fgpi_id,
-                    "ts": ts,
-                    "fgpi": score,
-                    "risk_class": cls,
-                    "species": preds,
+                    "reading_id": result["reading_id"],
+                    "fgpi_id": result["fgpi_id"],
+                    "ts": result["ts"],
+                    "fgpi": result["fgpi"],
+                    "risk_class": result["risk_class"],
+                    "species": result["species"],
                 }
             ),
             201,
@@ -732,6 +740,98 @@ def create_app(config_path: str | None = None) -> Flask:
             f"labels-{time.strftime('%Y%m%d')}.csv",
             columns,
             ({key: row.get(key) for key in columns} for row in rows),
+        )
+
+    # -------------------------------------------------------------- simulation
+    def _sim_authorized() -> bool:
+        """Same rule as labels: the dashboard may drive it, scripts need a token."""
+        if not ingest_token:
+            return True
+        if _token_ok(ingest_token):
+            return True
+        allowed = bool(auth_cfg.get("allow_dashboard_simulation", True))
+        return allowed and (_label_token_ok() or _same_origin())
+
+    def _sim_forbidden():
+        response = jsonify({"error": "unauthorized"})
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = 'Bearer realm="mushy"'
+        return response
+
+    def _sim_panel(state: dict, oob: bool = False):
+        return render_template(
+            "partials/simulation.html",
+            simulation=state,
+            cfg=cfg,
+            label_token=_label_token(),
+            oob=oob,
+        )
+
+    @app.get("/api/simulation")
+    def api_simulation():
+        return jsonify(simulation.state(cfg))
+
+    @app.post("/api/simulation")
+    def api_simulation_toggle():
+        if not _sim_authorized():
+            return _sim_forbidden()
+        raw = request.get_json(silent=True) or request.form.to_dict()
+        value = raw.get("enabled")
+        if isinstance(value, str):
+            value = value.strip().lower() in {"1", "true", "yes", "on"}
+        if value is None:
+            return jsonify({"error": "enabled is required"}), 400
+        state = simulation.set_enabled(bool(value), cfg)
+        if request.headers.get("HX-Request"):
+            return _sim_panel(state, oob=True)
+        return jsonify(state)
+
+    @app.post("/api/simulation/nodes")
+    def api_simulation_node_save():
+        if not _sim_authorized():
+            return _sim_forbidden()
+        raw = request.get_json(silent=True) or request.form.to_dict()
+        try:
+            node = validate_sim_node(raw, cfg.get("spatial", {}))
+        except ValidationError as exc:
+            return jsonify({"error": str(exc)}), 400
+        existing = {entry["node_id"] for entry in db.sim_nodes()}
+        if node["node_id"] not in existing and len(existing) >= simulation.max_nodes(cfg):
+            return (
+                jsonify(
+                    {"error": f"at most {simulation.max_nodes(cfg)} simulation nodes"}
+                ),
+                400,
+            )
+        node["created_ts"] = int(time.time())
+        db.upsert_sim_node(node)
+        state = simulation.state(cfg)
+        if request.headers.get("HX-Request"):
+            return _sim_panel(state, oob=True)
+        return jsonify({"ok": True, "node": node, **state}), 201
+
+    @app.delete("/api/simulation/nodes/<node_id>")
+    def api_simulation_node_delete(node_id: str):
+        if not _sim_authorized():
+            return _sim_forbidden()
+        removed = db.delete_sim_node(node_id)
+        state = simulation.state(cfg)
+        if request.headers.get("HX-Request"):
+            return _sim_panel(state, oob=True)
+        if not removed:
+            return jsonify({"error": "unknown simulation node"}), 404
+        return jsonify({"ok": True, "node_id": node_id, **state})
+
+    @app.get("/partials/simulation")
+    def partial_simulation():
+        return _sim_panel(simulation.state(cfg))
+
+    @app.get("/partials/simulation/table")
+    def partial_simulation_table():
+        """Only the node table. The form and the toggle live outside this swap."""
+        return render_template(
+            "partials/simulation_table.html",
+            simulation=simulation.state(cfg),
         )
 
     # ------------------------------------------------------------------- nodes

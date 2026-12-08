@@ -69,14 +69,35 @@ def load():
         return None
 
 
-def predict_proba(T: float, RH: float, L: float = -1.0) -> dict[str, float] | None:
+def _width(model) -> int:
+    try:
+        value = int(getattr(model, "n_features_in_", 3))
+    except (TypeError, ValueError):
+        return 3
+    return value if value > 0 else 3
+
+
+def predict_proba(
+    T: float, RH: float, L: float = -1.0, history: dict | None = None
+) -> dict[str, float] | None:
     """Species -> probability from the adapter, or None when unavailable."""
     model = load()
     if model is None:
         return None
     try:
-        lux = float(L) if L is not None and float(L) >= 0 else 0.0
-        proba = model.predict_proba([[float(T), float(RH), lux]])[0]
+        width = _width(model)
+        if width > 3:
+            if not history:
+                return None
+            from app.models import features  # local: avoids an import cycle
+
+            row = features.vector(history)
+            if len(row) != width:
+                return None
+        else:
+            lux = float(L) if L is not None and float(L) >= 0 else 0.0
+            row = [float(T), float(RH), lux]
+        proba = model.predict_proba([row])[0]
         classes = list(getattr(model, "classes_", []))
         if not classes:
             return None
@@ -129,18 +150,39 @@ def resource_check(cfg: dict | None = None) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _training_rows(labels: list[dict]) -> tuple[list[list[float]], list[str]]:
+def _training_rows(
+    labels: list[dict], width: int = 3
+) -> tuple[list[list[float]], list[str]]:
     """Supervised rows from labels that still have their sensor context."""
     X: list[list[float]] = []
     y: list[str] = []
+    temporal = width > 3
     for row in labels:
         if not row.get("observed"):
             continue
         t, rh = row.get("temperature"), row.get("humidity")
         if t is None or rh is None:
             continue
-        lux = row.get("lux")
-        X.append([float(t), float(rh), float(lux) if lux is not None and lux >= 0 else 0.0])
+        if temporal:
+            reading_id = row.get("reading_id")
+            if reading_id is None:
+                continue
+            try:
+                from app.models import features
+
+                vector = features.vector(
+                    features.build_features(int(reading_id), use_cache=False)
+                )
+            except Exception:
+                continue
+            if len(vector) != width:
+                continue
+            X.append(vector)
+        else:
+            lux = row.get("lux")
+            X.append(
+                [float(t), float(rh), float(lux) if lux is not None and lux >= 0 else 0.0]
+            )
         y.append(str(row["species"]))
     return X, y
 
@@ -175,7 +217,13 @@ def partial_update(label_rows: list[dict] | None = None, cfg: dict | None = None
     if not ok:
         return {"ok": False, "reason": f"resource guard: {detail}"}
 
-    X, y = _training_rows(new_rows)
+    from app.models.species import _load_model, _model_width
+
+    primary = _load_model()
+    width = _model_width(primary) if primary is not None else 3
+    X, y = _training_rows(new_rows, width)
+    if not X:
+        return {"ok": False, "reason": "no labelled rows with usable features"}
     if len(set(y)) < 2:
         return {"ok": False, "reason": "batch needs at least two species"}
 
@@ -188,6 +236,14 @@ def partial_update(label_rows: list[dict] | None = None, cfg: dict | None = None
     classes = _all_species()
     with _lock:
         model = load()
+        if model is not None and _width(model) != width:
+            return {
+                "ok": False,
+                "reason": (
+                    f"adapter expects {_width(model)} features, primary model {width};"
+                    " delete app/models/trained/species_sgd.joblib to rebuild"
+                ),
+            }
         if model is None:
             model = SGDClassifier(
                 loss="log_loss", alpha=1e-4, max_iter=1000, random_state=42

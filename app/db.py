@@ -15,6 +15,12 @@ from typing import Any, Iterable
 
 from app import db_path
 
+# How far back `node_status()` looks for a node. This is deliberately much wider
+# than the green/yellow/red freshness thresholds: those say how a node is doing,
+# they do not decide whether it is listed at all. A Pi that has been offline for
+# a week is still a node, and hiding it makes the panel look broken.
+NODE_LIST_WINDOW_S = 30 * 86400
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,7 +73,24 @@ CREATE TABLE IF NOT EXISTS alerts_log (
   status TEXT NOT NULL
 );
 
+-- Dashboard simulation nodes. Synthetic by construction: every id carries the
+-- `sim-` prefix, which is what keeps demo rows out of training by default.
+CREATE TABLE IF NOT EXISTS sim_nodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  node_id TEXT NOT NULL UNIQUE,
+  x REAL, y REAL,
+  temperature REAL NOT NULL,
+  humidity REAL NOT NULL,
+  lux REAL NOT NULL DEFAULT 0,
+  wobble REAL NOT NULL DEFAULT 0,     -- 0 = exactly the configured values
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_ts INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings(ts);
+-- Additive: every feature query filters (node_id, ts). CREATE INDEX IF NOT
+-- EXISTS means an existing deployment picks it up on the next init_db().
+CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);
 CREATE INDEX IF NOT EXISTS idx_fgpi_ts ON fgpi(ts);
 CREATE INDEX IF NOT EXISTS idx_species_fgpi ON species_predictions(fgpi_id);
 CREATE INDEX IF NOT EXISTS idx_labels_reading ON labels(reading_id);
@@ -235,6 +258,84 @@ def latest_reading_values() -> dict[str, float | None] | None:
     return dict(row) if row else None
 
 
+def as_reading_id(value: Any) -> int | None:
+    """`value` as a reading id when it is an integer, else None.
+
+    Lets `compute_fgpi()` / `predict_species()` accept either the frozen
+    `(T, RH, L)` form or the documented `(reading_id)` upgrade without a flag:
+    only integers have `__index__`, so `24.0` stays a temperature.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value.__index__())
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _node_predicate(node_id: str | None) -> tuple[str, tuple]:
+    """An index-friendly predicate: `(node_id, ts)` cannot be used with OR."""
+    if node_id is None:
+        return "node_id IS NULL", ()
+    return "node_id = ?", (node_id,)
+
+
+def reading_by_id(reading_id: int) -> dict[str, Any] | None:
+    """One reading row, or None when the id does not exist."""
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT id, ts, x, y, node_id, temperature, humidity, lux"
+            " FROM readings WHERE id = ?",
+            (int(reading_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def readings_for_features(
+    node_id: str | None, until_ts: int, limit: int
+) -> list[dict[str, Any]]:
+    """The newest `limit` readings for one node up to `until_ts`, oldest first.
+
+    Used by the temporal feature builder; a NULL node_id matches NULL rows so a
+    single-sensor deployment still gets a history instead of an empty vector.
+    """
+    limit = max(1, int(limit))
+    predicate, params = _node_predicate(node_id)
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, temperature, humidity, lux FROM readings"
+            f" WHERE {predicate} AND ts <= ?"
+            " ORDER BY ts DESC, id DESC LIMIT ?",
+            (*params, int(until_ts), limit),
+        ).fetchall()
+    return [dict(row) for row in reversed(rows)]
+
+
+def readings_between(
+    node_id: str | None, since_ts: int, until_ts: int, limit: int = 50000
+) -> list[dict[str, Any]]:
+    """Readings for one node in [since_ts, until_ts], oldest first."""
+    predicate, params = _node_predicate(node_id)
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, temperature, humidity, lux FROM readings"
+            f" WHERE {predicate} AND ts >= ? AND ts <= ?"
+            " ORDER BY ts ASC, id ASC LIMIT ?",
+            (*params, int(since_ts), int(until_ts), int(limit)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def node_latest_ts(node_id: str | None) -> int:
+    """Newest reading timestamp for one node (0 when the node has none)."""
+    predicate, params = _node_predicate(node_id)
+    with connection() as conn:
+        row = conn.execute(
+            f"SELECT MAX(ts) AS ts FROM readings WHERE {predicate}", params
+        ).fetchone()
+    return int(row["ts"]) if row and row["ts"] is not None else 0
+
+
 def sample_locations(seconds: int = 21600) -> list[dict]:
     """Distinct sensor sites with their newest FGPI, risk and top species."""
     cutoff = int(time.time()) - int(seconds)
@@ -258,6 +359,54 @@ def sample_locations(seconds: int = 21600) -> list[dict]:
             (cutoff,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def sim_nodes() -> list[dict[str, Any]]:
+    """Configured simulation nodes, oldest name first."""
+    with connection() as conn:
+        rows = conn.execute(
+            "SELECT node_id, x, y, temperature, humidity, lux, wobble, enabled"
+            " FROM sim_nodes ORDER BY node_id"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def upsert_sim_node(node: dict[str, Any]) -> None:
+    """Insert or replace one simulation node (node_id is the natural key)."""
+    with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO sim_nodes
+                (node_id, x, y, temperature, humidity, lux, wobble, enabled, created_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                x = excluded.x,
+                y = excluded.y,
+                temperature = excluded.temperature,
+                humidity = excluded.humidity,
+                lux = excluded.lux,
+                wobble = excluded.wobble,
+                enabled = excluded.enabled
+            """,
+            (
+                str(node["node_id"]),
+                node.get("x"),
+                node.get("y"),
+                float(node["temperature"]),
+                float(node["humidity"]),
+                float(node.get("lux", 0.0)),
+                float(node.get("wobble", 0.0)),
+                1 if node.get("enabled", True) else 0,
+                int(node.get("created_ts") or time.time()),
+            ),
+        )
+
+
+def delete_sim_node(node_id: str) -> bool:
+    """Remove one simulation node; False when it did not exist."""
+    with connection() as conn:
+        cur = conn.execute("DELETE FROM sim_nodes WHERE node_id = ?", (str(node_id),))
+        return cur.rowcount > 0
 
 
 def latest_fgpi_ts() -> int:
@@ -340,7 +489,8 @@ def labels_with_readings(since_ts: int = 0) -> list[dict]:
             """
             SELECT l.id, l.ts, l.species, l.observed, l.confidence, l.note,
                    l.operator, l.image_path,
-                   r.id AS reading_id, r.temperature, r.humidity, r.lux,
+                   r.id AS reading_id, r.ts AS reading_ts,
+                   r.temperature, r.humidity, r.lux,
                    r.x, r.y, r.node_id
             FROM labels l
             LEFT JOIN readings r ON r.id = l.reading_id
@@ -379,7 +529,7 @@ def node_status(interval_seconds: int = 30) -> list[dict]:
             GROUP BY r.node_id
             ORDER BY last_ts DESC
             """,
-            (int(time.time()) - 86400,),
+            (int(time.time()) - NODE_LIST_WINDOW_S,),
         ).fetchall()
         out: list[dict] = []
         for row in rows:

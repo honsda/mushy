@@ -216,8 +216,15 @@ when ADDR is tied high) and `raspi-gpio get 2-3` (`func=ALT0` = I2C live).
 | `spatial.fixed_node_position` | `[5.0, 4.0]` | known node coordinates; `null` stores no x/y |
 | `spatial.window_hours` | `6` | data window used for the map |
 | `server.host`, `server.port` | `0.0.0.0`, `5000` | Flask bind address |
-| `sensors.temp_offset`, `humidity_offset`, `lux_scale` | `0.0`, `0.0`, `1.0` | calibration, see [docs/calibration.md](docs/calibration.md) |
+| `sensors.temp_offset`, `humidity_offset`, `lux_scale` | `0.0`, `0.0`, `1.0` | Magnus temperature/RH correction, see [docs/calibration.md](docs/calibration.md) |
+| `sensors.calibration.<node_id>` | `{}` | per-node `temp_offset` / `rh_offset` overrides (key `default` applies to unlisted nodes) |
 | `sensors.simulate_nodes` | generated (3 sites) | explicit bench sites; `--simulate-nodes N` / `FUNGI_SIMULATE_NODES` overrides, `0` = single node |
+| `fgpi.momentum_k` | `0.02` | bounded trend nudge: FGPI × (1 + clamp(k·RH_slope_60·3600, ±0.10)); `0.0` = literal §8 |
+| `features.enabled` | `true` | build temporal features per reading (models opt in by width) |
+| `features.lookback_readings` | `120` | ring buffer (60 min at 30 s) |
+| `features.rh_threshold` | `80.0` | %RH for the time-of-wetness fractions |
+| `features.cumulative_window_days` | `7` | rolling window for the exposure fractions and means |
+| `features.max_gap_seconds` | `300` | cap one interval so downtime is not exposure |
 | `species.mode` | `auto` | `auto` = RF if joblib exists, else parametric |
 | `species.region` | `east_java` | applies `species_curves_indonesia.json` |
 | `species.model_path` | `""` | explicit joblib (repo-relative or absolute); empty = `species_rf_east_java.joblib` if present |
@@ -229,6 +236,9 @@ when ADDR is tied high) and `raspi-gpio get 2-3` (`func=ALT0` = I2C live).
 | `server.auth.ingest_token` | `""` | bearer token for writes; empty = open LAN demo |
 | `server.auth.ingest_rate_limit_seconds` | `5` | per-node ingest interval, `429` beyond |
 | `server.auth.allow_dashboard_labels` | `true` | operator's own browser may POST labels |
+| `server.auth.allow_dashboard_simulation` | `true` | operator's own browser may drive the simulator |
+| `simulation.interval_seconds` | `5` | demo cadence for the dashboard simulator (floor 1 s) |
+| `simulation.max_nodes` | `8` | cap on configured simulation nodes |
 | `alerts.enabled` | `false` | webhook/SMTP notifications on risk change |
 | `ui.transport` | `poll` | `sse` switches the dashboard to `/stream` |
 | `database.prune_days` | `90` | retention used by the maintenance timer |
@@ -338,7 +348,12 @@ does not turn the unit red.
 | POST | `/api/labels` | record a manual observation (present/absent) |
 | GET | `/api/labels?since=ISO` | labels with their joined reading |
 | GET | `/api/labels/export.csv` | labels + `temperature`/`humidity`/`lux` for retraining |
-| GET | `/api/nodes` | per-node `last_seen`/`age_s`/`t_avg`/`rh_avg`, status (`green`/`yellow`/`red`), latest FGPI |
+| GET | `/api/nodes` | per-node `last_seen`/`age_s`/`t_avg`/`rh_avg`, status (`green`/`yellow`/`red`), latest FGPI; nodes seen in the last 30 days are listed, however stale |
+| GET | `/api/simulation` | simulator state: `enabled`, cadence, nodes, last per-node output |
+| POST | `/api/simulation` | `{"enabled": true/false}` — start/stop the simulation loop |
+| POST | `/api/simulation/nodes` | add or update one simulation node (id, x/y, T, RH, lux, wobble) |
+| DELETE | `/api/simulation/nodes/<node_id>` | remove a simulation node |
+| GET | `/partials/simulation` | HTMX fragment: simulation panel |
 | GET | `/api/export.csv?table=readings&from=…&to=…` | streaming CSV, whitelisted tables |
 | GET | `/stream` | SSE push (only when `ui.transport: sse`) |
 
@@ -425,11 +440,39 @@ HTMX partially refreshes each panel independently:
 | Species | `/partials/species` | `every 10s` |
 | Map | `/partials/heatmap?layer=<key>` | `every 30s` (fallback) + `newdata` (new sample) + `change` on the dropdown |
 | Chart | `/api/series` (fetch) | `every 30s` |
+| Simulation | `/partials/simulation` | `every 5s` |
 
 No full-page reloads and no SPA framework. Chart refreshes share the same data
 window as the map. The dropdown selection survives the 30 s refresh because the
 active layer is embedded in the poll URL (`hx-vals` on an ancestor would win
 over the select's own value in htmx 1.9, so it is deliberately not used).
+
+### Simulation mode
+
+The panel under the cards drives a server-side loop that writes synthetic
+readings through `app/pipeline.ingest_sample()` — the same calibrate → store →
+features → FGPI → species path the sampler and `POST /api/ingest` use. The
+simulator owns no model: it supplies T/RH/lux, and whichever predictor the
+deployment has installed produces the score, ranking and confidence.
+
+- **Start/Stop** toggles a daemon thread (`simulation.interval_seconds`, default
+  5 s). It keeps running with the tab closed.
+- **Add/update a node** from the form: id, `x`/`y`, T, RH, lux and `wobble`.
+  `wobble 0` writes the values exactly; 0.1–3 adds a slow drift so the temporal
+  features have a trajectory to read. Saving an existing id updates it.
+- **Remove** deletes the node; no further samples are written for it.
+- Only the node table polls (every 5 s while running, `/partials/simulation/table`);
+  the form and the toggle sit outside that swap, so typing is never interrupted.
+
+Storage is split on purpose: nodes live in the additive `sim_nodes` table and
+survive a restart, the run flag is in memory only, so a reboot always returns to
+real-sensor mode. Node ids are forced into the `sim-` namespace and the header
+shows a `simulation` badge while it is on; simulated labels are excluded from
+training unless `--include-sim` is passed (see `docs/retraining.md`).
+
+If `sensors.simulate: true` and the `fungi-sampler` timer is running, two
+synthetic streams interleave — the panel warns, and `systemctl stop
+fungi-sampler` is the fix.
 
 ### Static asset budget
 
@@ -581,17 +624,42 @@ marked present at that same reading, so "nobody looked" is never recorded as
 
 ---
 
-## Training the RandomForest
+## Training the species model
 
 Training runs on a development machine only; the Pi never trains at runtime.
 Copy the resulting joblib into `app/models/trained/` if you want the ML tier.
 
 ```bash
 pip install scikit-learn joblib
-python scripts/train_species.py --data training_data_species.csv
+# optional, better on larger label sets:
+pip install lightgbm      # or xgboost; both fall back to RF if absent
+
+python scripts/train_species.py --data training_data_species.csv --model lightgbm
 # or, for a pipeline smoke test / bootstrap:
 python scripts/train_species.py
 ```
+
+`--model` accepts `lightgbm` (default), `xgboost` or `rf`; a missing optional
+library prints a warning and trains a RandomForest instead, so RF is always
+available. `--chrono-split 0.8` (default) trains on the earliest 80 % of
+timestamps and scores the latest 20 % — no future leakage. The holdout report
+(macro-F1, ECE, per class) is written to the model's `.meta.json`.
+
+Temporal features need history, so they come from labelled readings in the
+deployment database rather than a CSV:
+
+```bash
+python scripts/train_species.py --from-db --features temporal --ablate \
+    --model lightgbm --out app/models/trained/species_temporal.joblib
+python scripts/calibrate_model.py --model-path \
+    app/models/trained/species_temporal.joblib --from-db --features temporal
+```
+
+`--ablate` prints baseline `[T,RH,L]` vs the 15-column vector on the same
+chronological split, with macro-F1 and ECE, and ends in a `SHIP` / `DO NOT SHIP`
+verdict. Do not deploy a temporal model that does not beat the baseline on your
+own labels. `calibrate_model.py` fits temperature scaling so a reported 0.7 is
+roughly a 70 % frequency, not a rank.
 
 Approved data sources (spec §13):
 
@@ -619,7 +687,8 @@ real-world accuracy.
 curl -s "http://pi:5000/api/labels/export.csv?since=2025-01-01" -o labels.csv
 python scripts/merge_training_data.py --base data/regional/aspergillus_indonesia.csv \
   --labels labels.csv --out data/regional/combined.csv
-python scripts/train_species.py --data data/regional/combined.csv --region east_java --cv 5
+python scripts/train_species.py --data data/regional/combined.csv --region east_java \
+  --model lightgbm --chrono-split 0.8
 python scripts/compress_model.py --in app/models/trained/species_rf_east_java.joblib \
   --data data/regional/combined.csv --out app/models/trained/species_rf_east_java.min.joblib
 ```
@@ -743,8 +812,8 @@ purely an access path.
 One command covers the automatable criteria (throwaway DB, simulated sensors):
 
 ```bash
-python scripts/verify.py -v    # 20/20 passed, ~20 s
-python -m pytest tests -q      # 52 unit/API tests, no hardware
+python scripts/verify.py -v    # 21/21 passed, ~25 s
+python -m pytest tests -q      # 103 unit/API tests, no hardware
 ```
 
 The manual walkthrough below is for checking a live deployment by hand:
@@ -832,6 +901,8 @@ each refresh.
 |---|---|
 | `SensorError: ... not installed` | `pip install -r requirements.txt` inside the venv; on Pi install `libgpiod2` |
 | DHT22 intermittent failures | Check the 10 kΩ pull-up and 3.3 V; keep the cable short; the driver retries 3× |
+| DHT22 fails every attempt (`DHT sensor not found`) | `raspi-gpio get 4` must show `func=INPUT pull=UP`. If `/sys/kernel/debug/gpio` lists `gpio-4 … \|onewire@0) out hi`, the `dtoverlay=w1-gpio` line in `/boot/config.txt` is driving GPIO4: comment it out and reboot (or `echo onewire@0 > /sys/bus/platform/drivers/w1-gpio/unbind` for a live test) |
+| DHT22 still silent with the line free | The sensor is not answering at all: check VCC–GND at the sensor (~3.3 V), then continuity from its DATA pin to physical pin 7. Bare 4-pin AM2302 order is VCC, DATA, **NC**, GND — a one-pin shift puts DATA on NC |
 | BH1750 card shows `—` | `i2cdetect -y 1`; check ADDR→GND (`0x23`), enable I²C, add user to `i2c` group |
 | Heatmap takes >3 s | Lower `spatial.resolution` or `spatial.window_hours`; first render includes Matplotlib import |
 | Port 5000 busy | Change `server.port`, restart both units |

@@ -22,6 +22,7 @@
         <a class="rounded-full bg-white px-3 py-1 text-xs font-medium text-slate-700 shadow-sm hover:text-emerald-700"
            href="{{ url_for('api_labels_export') }}"
            title="Human observations as CSV for retraining">labels CSV</a>
+        <span id="sim-badge">{% if simulation.enabled %}<span class="rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-white shadow-sm">simulation</span>{% endif %}</span>
         <span class="inline-flex items-center gap-2 rounded-full bg-white px-3 py-1 shadow-sm">
           <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
           <span>{{ connection }}</span>
@@ -33,6 +34,8 @@
     <section id="cards" hx-get="{{ url_for('partial_cards') }}" hx-trigger="every 5s" hx-swap="innerHTML" aria-live="polite"{% if cfg.ui.transport == 'sse' %} data-sse="{{ url_for('stream') }}"{% endif %}>
       {% include "partials/cards.html" %}
     </section>
+
+    {% include "partials/simulation.html" %}
 
     <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
       <section id="species-panel" class="md:col-span-1" hx-get="{{ url_for('partial_species') }}" hx-trigger="every 10s" hx-swap="innerHTML">

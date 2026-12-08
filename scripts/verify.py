@@ -361,6 +361,50 @@ def check_confidence():
     return f"{len(species)} predictions tagged ({species[0]['confidence']})"
 
 
+def check_simulation():
+    """Dashboard simulator: a synthetic node is scored by the real pipeline."""
+    import app.simulation as simulation
+
+    simulation.reset()
+    created = client().post(
+        "/api/simulation/nodes",
+        json={
+            "node_id": "verify-sim",
+            "temperature": 25.0,
+            "humidity": 90.0,
+            "lux": 50.0,
+            "wobble": 0,
+        },
+    )
+    assert created.status_code == 201, created.get_data(as_text=True)[:200]
+    node = created.get_json()["node"]
+    assert node["node_id"] == "sim-verify-sim", node
+
+    results = simulation.tick()
+    assert len(results) == 1, results
+    result = results[0]
+    assert result["risk_class"] in RISK_CLASSES, result
+    assert len(result["species"]) == 5, result
+    assert all(entry.get("confidence") for entry in result["species"]), result
+
+    panel = client().get("/partials/simulation").get_data(as_text=True)
+    assert "sim-verify-sim" in panel, "panel does not list the node"
+    assert "synthetic" in panel.lower(), "panel does not label synthetic data"
+
+    table = client().get("/partials/simulation/table").get_data(as_text=True)
+    assert 'id="sim-table"' in table, "table partial lost its poll target"
+    assert "<form" not in table, "table partial must not include the form"
+    assert "sim-verify-sim" in table, "table partial does not list the node"
+
+    assert client().delete("/api/simulation/nodes/sim-verify-sim").status_code == 200
+    assert simulation.tick() == [], "removed node still writes"
+    simulation.reset()
+    return (
+        f"node -> FGPI {result['fgpi']:.0f} {result['risk_class']}, "
+        f"{len(result['species'])} species, loop off"
+    )
+
+
 def check_regional_overlay():
     import app.models.species as model
 
@@ -396,6 +440,7 @@ CHECKS = (
     ("labels", check_labels),
     ("nodes + CSV export", check_nodes_and_export),
     ("confidence", check_confidence),
+    ("simulation", check_simulation),
     ("regional overlay", check_regional_overlay),
     ("transport", check_sse_off_by_default),
 )

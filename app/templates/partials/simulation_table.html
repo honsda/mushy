@@ -1,0 +1,102 @@
+{# Polling region of the simulation panel.
+
+   Only this table refreshes. It is a separate file so htmx can swap it without
+   touching the form or the toggle: replacing the whole panel every few seconds
+   used to reset whatever was being typed. #}
+<div id="sim-table" class="mt-3"
+     {% if simulation.enabled %}
+     hx-get="{{ url_for('partial_simulation_table') }}"
+     hx-trigger="every 5s"
+     hx-swap="outerHTML"
+     {% endif %}>
+  {% if simulation.nodes %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-left text-xs">
+      <thead>
+        <tr class="text-slate-500">
+          <th class="py-1 pr-2 font-medium">node</th>
+          <th class="py-1 pr-2 font-medium">x, y</th>
+          <th class="py-1 pr-2 font-medium">set T / RH / lux</th>
+          <th class="py-1 pr-2 font-medium">last sample</th>
+          <th class="py-1 pr-2 font-medium">FGPI</th>
+          <th class="py-1 pr-2 font-medium">top species</th>
+          <th class="py-1"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for node in simulation.nodes %}
+        {% set last = simulation.last.get(node.node_id) %}
+        <tr class="border-t border-slate-100 align-top">
+          <td class="py-1.5 pr-2 font-medium text-slate-800">
+            {{ node.node_id }}
+            {% if not node.enabled %}
+            <span class="ml-1 rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500">paused</span>
+            {% endif %}
+            {% if node.wobble and node.wobble >= 0.1 %}
+            <span class="ml-1 text-[10px] text-slate-400">&plusmn;{{ '%.1f'|format(node.wobble) }}</span>
+            {% endif %}
+          </td>
+          <td class="py-1.5 pr-2 text-slate-500">
+            {{ '%.1f'|format(node.x) if node.x is not none else '&mdash;'|safe }},
+            {{ '%.1f'|format(node.y) if node.y is not none else '&mdash;'|safe }}
+          </td>
+          <td class="py-1.5 pr-2 text-slate-600">
+            {{ '%.1f'|format(node.temperature) }} &deg;C /
+            {{ '%.1f'|format(node.humidity) }} % /
+            {{ '%.0f'|format(node.lux or 0) }} lx
+          </td>
+          <td class="py-1.5 pr-2 text-slate-500">
+            {% if last %}
+            {{ '%.1f'|format(last.temperature) }} &deg;C /
+            {{ '%.1f'|format(last.humidity) }} % /
+            {{ '%.0f'|format(last.lux) }} lx
+            {% else %}
+            {{ 'waiting' if simulation.enabled else 'not running' }}
+            {% endif %}
+          </td>
+          <td class="py-1.5 pr-2">
+            {% if last %}
+            <span class="font-semibold
+              {% if last.risk_class == 'critical' %}text-red-600
+              {% elif last.risk_class == 'high' %}text-orange-600
+              {% elif last.risk_class == 'moderate' %}text-amber-600
+              {% else %}text-emerald-600{% endif %}">
+              {{ '%.0f'|format(last.fgpi) }}
+            </span>
+            <span class="text-slate-400">{{ last.risk_class }}</span>
+            {% else %}
+            <span class="text-slate-400">&mdash;</span>
+            {% endif %}
+          </td>
+          <td class="py-1.5 pr-2 text-slate-600">
+            {% if last and last.species %}
+            {{ last.species }}
+            <span class="text-[10px] text-slate-400">({{ last.confidence }})</span>
+            {% else %}
+            <span class="text-slate-400">&mdash;</span>
+            {% endif %}
+          </td>
+          <td class="py-1.5 text-right">
+            <button type="button"
+                    class="rounded px-2 py-0.5 text-[11px] text-red-600 hover:bg-red-50"
+                    title="Remove this simulation node"
+                    hx-delete="{{ url_for('api_simulation_node_delete', node_id=node.node_id) }}"
+                    hx-target="#simulation-panel"
+                    hx-swap="outerHTML"
+                    hx-confirm="Remove simulation node &quot;{{ node.node_id }}&quot;?">
+              remove
+            </button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="rounded bg-slate-50 px-2 py-2 text-xs text-slate-500">
+    No simulation nodes yet. Add one above, then press Start. The node's values
+    are handed to the deployment's own predictor &mdash; you are watching it
+    answer, not a demo model.
+  </p>
+  {% endif %}
+</div>

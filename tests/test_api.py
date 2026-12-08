@@ -213,6 +213,17 @@ def test_sse_disabled_by_default(app_client):
     assert app_client.get("/stream").status_code == 404
 
 
+def test_latest_shape_is_unchanged_by_the_temporal_upgrade(app_client):
+    """The dashboard contract must not move when inference starts using history."""
+    body = app_client.get("/api/latest").get_json()
+    expected = {"ts", "fgpi", "risk_class", "species", "reading", "node_id"}
+    assert expected <= set(body)
+    assert all(
+        {"species", "suitability", "confidence"} <= set(entry)
+        for entry in body["species"]
+    )
+
+
 def test_schemas_reject_out_of_range():
     from app.schemas import ValidationError, validate_label, validate_reading
 

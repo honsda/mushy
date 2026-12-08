@@ -6,7 +6,14 @@ lux preference. Values are literature-derived niche midpoints; they support
 *ranking*, not detection.
 
 Tier 2 (preferred when trained/species_rf.joblib exists): scikit-learn
-RandomForestClassifier loaded with joblib, predict_proba over [T, RH, lux].
+RandomForest, LightGBM or XGBoost loaded with joblib, predict_proba over
+[T, RH, lux] or over the 15-column temporal vector from
+`app/models/features.py` (chosen automatically from `n_features_in_`).
+
+Probabilities from a tree ensemble are ranks, not calibrated frequencies. When
+the model's `meta.json` carries a temperature from `scripts/calibrate_model.py`,
+the posterior is rescaled by `softmax(log(p) / T_cal)` before it is reported, so
+"suitability 0.7" means roughly seven times in ten rather than "ranked 0.7".
 
 Guardrail: this module never claims detection. It returns predicted
 suitability scores only.
@@ -170,7 +177,13 @@ def _meta() -> dict:
 
 
 def _load_model() -> Any | None:
-    """Load the RandomForest once; hot-reload if the joblib file changes."""
+    """Load the model once; hot-reload if the joblib file changes.
+
+    `n_jobs` is forced to 1 on the loaded estimator. Training benefits from all
+    cores, but inference scores exactly one row per call, so a parallel forest
+    only pays joblib's thread-pool startup: measured 27.5 ms -> 5.5 ms per
+    `predict_proba` on a 100-tree model.
+    """
     global _model_cache
     path = _model_path()
     try:
@@ -183,10 +196,99 @@ def _load_model() -> Any | None:
         import joblib  # type: ignore
 
         model = joblib.load(path)
+        if hasattr(model, "n_jobs"):
+            model.n_jobs = 1
         _model_cache = ((str(path), mtime), model)
         return model
     except Exception:
         return None
+
+
+def _calibration_temperature() -> float:
+    """`T_cal` from the model's meta.json (1.0 = no scaling)."""
+    meta = _meta() or {}
+    block = meta.get("calibration")
+    value = None
+    if isinstance(block, dict):
+        value = block.get("temperature")
+    if value is None:
+        value = meta.get("calibration_temperature")
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (temperature > 0) or temperature != temperature:
+        return 1.0
+    return max(0.05, min(10.0, temperature))
+
+
+def temperature_scale(probabilities: list[float], temperature: float) -> list[float]:
+    """`softmax(log(p) / T)` for a probability vector; T = 1 is the identity.
+
+    Tree ensembles emit average leaf frequencies, which are over-confident on
+    unseen rows. Raising each p to 1/T and renormalising is the same operation
+    applied to the implied logits, without needing the forest's raw scores.
+    """
+    try:
+        t = float(temperature)
+    except (TypeError, ValueError):
+        return list(probabilities)
+    if not (t > 0) or abs(t - 1.0) < 1e-9:
+        return list(probabilities)
+    t = max(0.05, min(10.0, t))
+    scaled = [max(1e-12, min(1.0, float(p))) ** (1.0 / t) for p in probabilities]
+    total = sum(scaled) or 1.0
+    return [value / total for value in scaled]
+
+
+def fit_temperature(
+    probabilities: list[list[float]],
+    truth: list[str],
+    classes: list[str],
+    *,
+    low: float = 0.25,
+    high: float = 5.0,
+    steps: int = 96,
+) -> dict[str, float]:
+    """Grid-search the temperature that minimises validation NLL.
+
+    Pure Python on purpose: `scripts/calibrate_model.py` runs on the dev
+    machine but the same function is importable on the Pi without scipy.
+    Returns {"temperature", "nll", "rows"}.
+    """
+    import math
+
+    pairs: list[tuple[list[float], int]] = []
+    index_of = {name: index for index, name in enumerate(classes)}
+    for row, label in zip(probabilities, truth):
+        index = index_of.get(str(label))
+        if index is None or index >= len(row):
+            continue
+        pairs.append(([float(p) for p in row], index))
+    if not pairs:
+        return {"temperature": 1.0, "nll": float("nan"), "rows": 0}
+
+    def nll_at(temperature: float) -> float:
+        total = 0.0
+        for row, index in pairs:
+            scaled = temperature_scale(row, temperature)
+            total -= math.log(max(scaled[index], 1e-12))
+        return total / len(pairs)
+
+    best_temperature, best_nll = 1.0, nll_at(1.0)
+    if steps < 2 or high <= low:
+        return {"temperature": best_temperature, "nll": best_nll, "rows": len(pairs)}
+    step = (high - low) / (steps - 1)
+    for index in range(steps):
+        candidate = low + step * index
+        score = nll_at(candidate)
+        if score < best_nll - 1e-12:
+            best_temperature, best_nll = candidate, score
+    return {
+        "temperature": round(best_temperature, 4),
+        "nll": round(best_nll, 6),
+        "rows": len(pairs),
+    }
 
 
 def _triangular(x: float, low: float, opt: float, high: float) -> float:
@@ -254,8 +356,9 @@ def _parametric(T: float, RH: float, L: float | None) -> list[dict]:
             l_factor = _lux_membership(L, curve.get("lux_pref"))
             score = max(0.0, min(1.0, t_factor * rh_factor * l_factor))
             # Inside the niche envelope both memberships are comfortably above
-            # zero; near an edge the parametric score is a guess, so say so.
-            on_edge = min(t_factor, rh_factor) < 0.15
+            # zero; within 10 % of a curve edge the parametric score is a guess,
+            # so say so (the prompt's `low` rule).
+            on_edge = min(t_factor, rh_factor) < 0.10
             ranked.append(
                 {
                     "species": str(curve["name"]),
@@ -287,15 +390,94 @@ def _in_training_range(T: float, RH: float, L: float | None) -> bool | None:
     return True
 
 
-def _ml(T: float, RH: float, L: float | None) -> list[dict] | None:
+def _features_in_range(
+    history: dict | None, T: float, RH: float
+) -> bool | None:
+    """True/False when the model ships ranges, None when it ships none.
+
+    Every feature that has a recorded training range must sit inside it: a
+    temporal model asked about a 7-day exposure it never saw is extrapolating,
+    and its probability must not inherit "high" confidence.
+    """
+    ranges = _meta().get("feature_ranges") or {}
+    if not ranges:
+        return None
+    if history:
+        checked = 0
+        for name, value in history.items():
+            bounds = ranges.get(name)
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                continue
+            checked += 1
+            try:
+                number = float(value)
+                low, high = float(bounds[0]), float(bounds[1])
+            except (TypeError, ValueError):
+                continue
+            if not (low <= number <= high):
+                return False
+        if checked:
+            return True
+    return _in_training_range(T, RH, None)
+
+
+def _model_width(model: Any) -> int:
+    """How many columns the estimator expects (3 = raw T/RH/L, 15 = temporal)."""
+    try:
+        width = int(getattr(model, "n_features_in_", 3))
+    except (TypeError, ValueError):
+        return 3
+    return width if width > 0 else 3
+
+
+def _is_number(value: Any) -> bool:
+    try:
+        float(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _class_labels(model: Any) -> list[str]:
+    """Species names for the model's probability columns.
+
+    XGBoost requires numeric labels, so `train_species.py` fits it on encoded
+    integers and its `classes_` are 0..k-1. The names are written to
+    `meta["classes"]` in that order, so map them back rather than reporting
+    "0", "1", "2" as species.
+    """
+    names = [str(value) for value in getattr(model, "classes_", [])]
+    if names and all(_is_number(name) for name in names):
+        meta_classes = [str(name) for name in (_meta().get("classes") or [])]
+        if len(meta_classes) == len(names):
+            return meta_classes
+    return names
+
+
+def _ml(T: float, RH: float, L: float | None, history: dict | None = None) -> list[dict] | None:
     model = _load_model()
     if model is None:
         return None
     try:
         lux = float(L) if L is not None and L >= 0 else 0.0
-        proba = model.predict_proba([[T, RH, lux]])[0]
-        classes = list(getattr(model, "classes_", []))
-        in_range = _in_training_range(T, RH, L)
+        width = _model_width(model)
+        if width > 3:
+            # A temporal model needs the feature history; without it, scoring a
+            # zero vector would be worse than the parametric fallback.
+            if not history:
+                return None
+            from app.models import features  # local: avoids an import cycle
+
+            row = features.vector(history)
+            if len(row) != width:
+                return None
+        else:
+            row = [T, RH, lux]
+        proba = temperature_scale(
+            [float(p) for p in model.predict_proba([row])[0]], _calibration_temperature()
+        )
+        classes = _class_labels(model)
+        in_range = _features_in_range(history, T, RH)
         # An ML model asked about conditions it never saw reports high numbers
         # with no evidence behind them; confidence must not inherit that.
         confidence = "high" if in_range is not False else "low"
@@ -309,7 +491,9 @@ def _ml(T: float, RH: float, L: float | None) -> list[dict] | None:
         return None
 
 
-def _sgd_proba(T: float, RH: float, L: float | None) -> dict[str, float] | None:
+def _sgd_proba(
+    T: float, RH: float, L: float | None, history: dict | None = None
+) -> dict[str, float] | None:
     """Incremental adapter probabilities, or None when disabled/absent."""
     cfg = load_config().get("species", {})
     if not (cfg.get("sgd") or {}).get("enabled", True):
@@ -317,7 +501,7 @@ def _sgd_proba(T: float, RH: float, L: float | None) -> dict[str, float] | None:
     try:
         from app.models import species_sgd  # local import: optional dependency path
 
-        proba = species_sgd.predict_proba(T, RH, L)
+        proba = species_sgd.predict_proba(T, RH, L, history=history)
     except Exception:
         return None
     return proba or None
@@ -368,14 +552,53 @@ def _blend(ranked: list[dict], sgd: dict[str, float], weight: float) -> list[dic
     return blended
 
 
-def predict_species(T: float, RH: float, L: float = -1.0) -> list[dict]:
+def predict_species(
+    T: float | int,
+    RH: float | None = None,
+    L: float = -1.0,
+    *,
+    history: dict | None = None,
+) -> list[dict]:
     """Return [{'species', 'suitability', 'confidence'}, ...] sorted desc, top-5.
 
+    Two call forms, both supported:
+
+    * ``predict_species(reading_id)`` — the documented temporal form. Loads the
+      row and builds its history, so a temporal model gets its 15 columns.
+    * ``predict_species(T, RH, L)`` — the frozen spec section 7 form. A model
+      trained on the temporal vector falls back to the parametric tier when no
+      `history` is supplied, rather than scoring a zero vector.
+
     Confidence is a property of the evidence, not of the number:
-      high    - trained model, input inside its training feature range
+      high    - trained model, every feature inside its training range
       medium  - parametric curves, input comfortably inside the niche
       low     - input near/outside the envelope, or a model extrapolating
     """
+    if RH is None:
+        import app.db as db
+
+        reading_id = db.as_reading_id(T)
+        if reading_id is not None:
+            row = db.reading_by_id(reading_id)
+            if row is None:
+                T, RH = 0.0, 0.0
+            else:
+                T = row["temperature"]
+                RH = row["humidity"]
+                L = row["lux"] if row["lux"] is not None else -1.0
+                if history is None:
+                    try:
+                        from app.models import features  # local: avoids a cycle
+
+                        history = features.build_features(reading_id)
+                    except Exception:
+                        log.debug(
+                            "feature build failed for reading %s", reading_id, exc_info=True
+                        )
+        else:
+            # A non-integer with no RH is nonsense input, not a reading id.
+            RH = 0.0
+
     cfg = load_config().get("species", {})
     top_k = max(1, min(10, int(cfg.get("top_k", 5))))
     mode = str(cfg.get("mode", "auto")).lower()
@@ -393,11 +616,11 @@ def predict_species(T: float, RH: float, L: float = -1.0) -> list[dict]:
     with _lock:
         ranked: list[dict] | None = None
         if mode in {"auto", "ml"}:
-            ranked = _ml(t, rh, lux)
+            ranked = _ml(t, rh, lux, history)
         if ranked is None:
             ranked = _parametric(t, rh, lux)
         ranked_for_blend = ranked
-        sgd = _sgd_proba(t, rh, lux)
+        sgd = _sgd_proba(t, rh, lux, history)
         blend_enabled, blend_weight = _blend_settings(cfg)
         if ranked_for_blend and sgd and blend_enabled:
             ranked = _blend(ranked_for_blend, sgd, blend_weight)
@@ -423,8 +646,10 @@ def backend_name() -> str:
     """Human-readable backend label for the dashboard."""
     mode = str(load_config().get("species", {}).get("mode", "auto")).lower()
     label = "parametric curves"
-    if mode != "parametric" and _load_model() is not None:
-        label = "RandomForest (joblib)"
+    model = _load_model() if mode != "parametric" else None
+    if model is not None:
+        name = type(model).__name__
+        label = "RandomForest (joblib)" if name.startswith("RandomForest") else f"{name} (joblib)"
     sgd_enabled = bool((load_config().get("species", {}).get("sgd") or {}).get("enabled", True))
     if sgd_enabled:
         try:
