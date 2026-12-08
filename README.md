@@ -95,25 +95,40 @@ mushy/                         # deployed as fungi-forecast/
 ├── app/
 │   ├── __init__.py            # config loading + paths
 │   ├── server.py              # Flask app factory + routes
+│   ├── pipeline.py            # ingest_sample(): calibrate → store → features → FGPI → species
+│   ├── simulation.py          # server-side simulator loop (dashboard panel)
+│   ├── schemas.py             # ingest/label payload validation
+│   ├── alerts.py              # optional webhook/SMTP on risk change
+│   ├── db.py                  # SQLite schema + helpers + migrations
 │   ├── sensors/
+│   │   ├── __init__.py        # read_samples() fan-out + fail-open [-1 lux]
 │   │   ├── dht22.py           # read_temperature_humidity()
-│   │   └── light.py           # read_lux()
+│   │   ├── light.py           # read_lux()
+│   │   └── calibration.py     # per-node offsets/scales from config
 │   ├── models/
-│   │   ├── fgpi.py            # compute_fgpi()
-│   │   ├── species.py         # predict_species()
+│   │   ├── fgpi.py            # compute_fgpi() + bounded momentum nudge
+│   │   ├── species.py         # predict_species() (parametric | joblib | blend)
+│   │   ├── species_sgd.py     # incremental adapter (nightly partial_fit)
+│   │   ├── features.py        # 15-column temporal feature vector
 │   │   └── trained/
-│   │       └── species_curves.json
+│   │       ├── species_curves.json          # literature cardinal ranges
+│   │       └── species_curves_indonesia.json # East Java overlay
 │   ├── spatial/
 │   │   ├── interpolate.py     # grid_data() + grid_values()
 │   │   ├── layers.py          # map layer specs (units, ramps, domains)
 │   │   └── heatmap.py         # render_png() / render_layer_png()
-│   ├── db.py                  # SQLite schema + helpers
 │   └── templates/
 │       ├── dashboard.html
 │       └── partials/
 │           ├── cards.html
 │           ├── species.html
-│           └── heatmap.html
+│           ├── heatmap.html
+│           ├── nodes.html
+│           ├── simulation.html
+│           ├── simulation_table.html
+│           ├── label_widget.html
+│           ├── label_modal.html
+│           └── label_saved.html
 ├── static/
 │   ├── dashboard.css          # precompiled utilities (3.6 KB)
 │   ├── htmx.min.js            # 1.9.12 (48.1 KB)
@@ -124,25 +139,35 @@ mushy/                         # deployed as fungi-forecast/
 │   └── *.gz                   # precompressed siblings served by Flask
 ├── scripts/
 │   ├── build_tailwind.sh      # dev machine only
-│   ├── train_species.py       # offline training
-│   ├── nightly_sgd_update.py  # 02:00 adapter update (systemd timer)
+│   ├── sample_loop.py         # 30 s sampling daemon
+│   ├── init_db.py             # create schema
+│   ├── migrate_db.py          # idempotent v2/v3 migration for old DBs
+│   ├── train_species.py       # offline training (+ --ablate, temporal features)
+│   ├── calibrate_model.py     # temperature-scaling calibration of a joblib
 │   ├── compress_model.py      # joblib compress + guarded pruning
 │   ├── merge_training_data.py # labels + negatives -> one CSV
-│   ├── migrate_db.py          # idempotent v2/v3 migration for old DBs
+│   ├── fetch_regional_data.py # bbox/GBIF filter for regional training sets
+│   ├── nightly_sgd_update.py  # 02:00 adapter update (systemd timer)
+│   ├── db_maintenance.py      # weekly prune + backup + vacuum (timer)
 │   ├── dataset_check.py       # FGPI vs published mould-index dataset
+│   ├── check_budget.py        # advisory RSS / latency / asset budget
 │   ├── verify.py              # one-command §15 acceptance gate
-│   ├── sample_loop.py         # 30 s sampling daemon
-│   └── init_db.py
+│   └── fixtures/              # offline dataset sample for CI
 ├── docs/                      # SPEC.md, calibration.md, retraining.md
 │   └── SPEC.md               # original brief, verbatim
 ├── AGENTS.md                  # working agreement for coding sessions
+├── THIRD_PARTY_NOTICES.md     # vendored JS licenses
 ├── systemd/
 │   ├── fungi-server.service
-│   └── fungi-sampler.service
+│   ├── fungi-sampler.service
+│   ├── fungi-incremental.service + .timer
+│   └── fungi-maintenance.service + .timer
 ├── config.yaml
 ├── requirements.txt
 ├── requirements-dev.txt         # + pytest, dev/CI only
-├── tests/                       # pytest: fgpi, species, db, api, alerts, stream
+├── tests/                       # pytest: fgpi, species (+temporal/parametric),
+│                                #   features, calibration, simulation, db,
+│                                #   api, alerts/stream, blend/migrate
 ├── .github/workflows/ci.yml     # compile + pytest + budget guardrails
 └── README.md
 ```
@@ -349,6 +374,9 @@ does not turn the unit red.
 | GET | `/api/labels?since=ISO` | labels with their joined reading |
 | GET | `/api/labels/export.csv` | labels + `temperature`/`humidity`/`lux` for retraining |
 | GET | `/api/nodes` | per-node `last_seen`/`age_s`/`t_avg`/`rh_avg`, status (`green`/`yellow`/`red`), latest FGPI; nodes seen in the last 30 days are listed, however stale |
+| GET | `/partials/simulation/table` | HTMX fragment: only the node table (5 s while running) |
+| GET | `/partials/nodes` | HTMX fragment: per-node health |
+| GET | `/partials/label_widget`, `/partials/label_modal`, `/partials/label_saved` | HTMX fragments: labelling UI |
 | GET | `/api/simulation` | simulator state: `enabled`, cadence, nodes, last per-node output |
 | POST | `/api/simulation` | `{"enabled": true/false}` — start/stop the simulation loop |
 | POST | `/api/simulation/nodes` | add or update one simulation node (id, x/y, T, RH, lux, wobble) |
@@ -402,8 +430,10 @@ curl -X POST http://localhost:5000/api/ingest \
   "ts": 1795425036,
   "fgpi": 80.0,
   "risk_class": "critical",
+  "node_id": "pi-01",
   "species": [
-    {"species": "Aspergillus ochraceus group", "suitability": 0.901}
+    {"rank": 1, "species": "Aspergillus ochraceus group",
+     "suitability": 0.901, "confidence": "high"}
   ],
   "reading": {"temperature": 27.0, "humidity": 92.0, "lux": 80.0,
                "x": 2.0, "y": 1.5, "node_id": "test-node"}
@@ -411,8 +441,9 @@ curl -X POST http://localhost:5000/api/ingest \
 ```
 
 `/api/ingest` computes FGPI and species server-side, inserts all three tables,
-and returns `201` with the new ids. It is intended for the trusted LAN / BT PAN;
-there is no authentication.
+and returns `201` with the new ids. It is intended for the trusted LAN / BT PAN:
+auth is open until you set `server.auth.ingest_token` (or
+`MUSHY_INGEST_TOKEN`), after which every write needs the bearer header.
 
 ---
 
@@ -521,6 +552,11 @@ FGPI = 100 * f_T * f_RH
 risk_class: <25 low | 25-50 moderate | 50-75 high | >75 critical
 ```
 
+`fgpi.momentum_k` (default `0.02`) optionally multiplies FGPI by
+`1 + clamp(k · RH_slope_60 · 3600, ±0.10)` — a bounded trend nudge that keeps the
+number moving on real data without changing its scale. `0.0` is the literal §8
+formula; the nudge is capped at ±10 % so it can never cross two classes.
+
 `fgpi.humidity_curve: spec` restores the literal §8 ramp (0 below 60 %RH,
 1 above 80). The shipped default is the smoothstep above because the literal
 ramp is a cliff: it holds the index at exactly 0 for every reading below
@@ -545,11 +581,16 @@ primarily to moisture and temperature.
    *Aspergillus versicolor*, *Stachybotrys chartarum*, *Eurotium herbariorum*,
    *Aspergillus niger*, *Aspergillus ochraceus* group, and *Fusarium* spp.
    Suitability is the product of the memberships, ranked descending, top-5.
-2. **ML (preferred when present)** — `app/models/trained/species_rf.joblib`,
-   a scikit-learn `RandomForestClassifier` trained on
-   `[temperature, relative_humidity, lux]`; `predict_proba` is ranked top-5.
-   If the file is missing or fails to load, the parametric tier is used
-   automatically.
+2. **ML (preferred when present)** — `app/models/trained/species_rf.joblib`
+   (`species_rf_east_java.joblib` when `species.region: east_java`), a
+   scikit-learn `RandomForestClassifier` / LightGBM / XGBoost model trained on
+   `[temperature, relative_humidity, lux]` or the 15-column temporal vector;
+   `predict_proba` is ranked top-5. If the file is missing or fails to load, the
+   parametric tier is used automatically.
+3. **Blended / adapted (optional)** — with a joblib present, the SGD adapter
+   (`species_sgd.py`, fed by the nightly timer) is blended in at
+   `species.blend` (default `rf_weight: 0.7`, `sgd_weight: 0.3`). No adapter, no
+   blend: a fresh install stays purely parametric.
 
 Curve provenance is documented in `species_curves.json → _meta.sources`:
 Pitt & Hocking (2009), Flannigan & Miller (2011), Grant et al. (1989),
@@ -886,7 +927,9 @@ each refresh.
 - **Spatial map quality depends on node coverage.** A single fixed node yields a
   uniform surface. Add `x`/`y` via `/api/ingest` or run `--mobile` to exercise
   interpolation. IDW smooths; it does not model airflow or building geometry.
-- **No ingest authentication.** Keep the dashboard on a trusted LAN or BT PAN.
+- **Writes are open until you set a token.** With no `server.auth.ingest_token`
+  there is no ingest authentication; keep it on a trusted LAN or BT PAN, or set
+  `MUSHY_INGEST_TOKEN` and send `Authorization: Bearer …`.
 - **SQLite** grows slowly (one row per 30 s plus five species rows). Back up
   `fungi.db`; prune old rows if flash lifetime is a concern.
 - **Bluetooth PAN is an access path only** — device pairing/security is handled
