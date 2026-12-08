@@ -592,6 +592,54 @@ primarily to moisture and temperature.
    `species.blend` (default `rf_weight: 0.7`, `sgd_weight: 0.3`). No adapter, no
    blend: a fresh install stays purely parametric.
 
+#### Scenario: every suitability reads 0.0 (and why that is not a bug)
+
+A plausible live case: the dashboard shows FGPI 36 (`moderate`) while the
+species panel lists five species at `0.0`. Nothing has failed — the room is
+drier than every niche floor. The two numbers answer different questions:
+FGPI responds from 40 %RH (early warning), niche membership starts at
+`RH_min` (65–85 %RH depending on species).
+
+Worked example, `species.region: east_java`, 25 °C, 170 lx:
+
+| Indoor RH | Top-3 suitability |
+|---|---|
+| 56 % | 0 / 0 / 0 |
+| 70 % | 0 / 0 / 0 |
+| 75 % | *A. versicolor* 0.20, *Eurotium* 0.11, *A. niger* 0.10 |
+| 80 % | *A. versicolor* 0.41, *Eurotium* 0.30, *A. niger* 0.27 |
+| 85 % | *A. versicolor* 0.61, *Eurotium* 0.49, *A. ochraceus* 0.48 |
+| 90 % | *F. oxysporum* 0.96, *A. versicolor* 0.73, *A. ochraceus* 0.73 |
+
+Because `_rh_membership` is a hard ramp, `max(0, (RH - RH_min) /
+(RH_opt - RH_min))`, any reading at or below the lowest `RH_min` in the active
+curve table (65–70 %RH) yields exactly zero for all tracked species, and all
+five rows carry `confidence: low` (the `on_edge` rule, since a membership
+under 0.10 is a guess). A deployment that has logged weeks of 40–70 %RH air
+will therefore have ~0 non-zero rows in `species_predictions` — correct
+output, not a stalled model.
+
+How to tell this apart from a real breakage:
+
+```bash
+# 1. the ranking responds when humidity is the only thing that changes
+python -c "from app.models.species import predict_species as p; print(p(25,85,170)[:2])"
+
+# 2. what the stored rows actually saw
+sqlite3 fungi.db "select round(min(humidity),1), round(max(humidity),1),\
+  round(avg(humidity),1) from readings;"
+
+# 3. which tier answered - no joblib means parametric curves only
+ls app/models/trained/
+```
+
+If (1) returns non-zero and (2) shows mean RH under ~70 %, the zeros are the
+biology. Do not "fix" it by lowering `RH_min` in the curve table: those
+floors come from the literature (see `_meta.sources`), and a species that
+needs 85 %RH does not grow at 60 %RH. Raise the humidity, run
+`FUNGI_SIMULATE=1` (~86 %RH) to exercise the ranking, or make the panel say
+"all species below niche floor" instead of showing five empty bars.
+
 Curve provenance is documented in `species_curves.json → _meta.sources`:
 Pitt & Hocking (2009), Flannigan & Miller (2011), Grant et al. (1989),
 Andersen/Nielsen/Jarvis (2002), Andrews & Pitt (1987), Samson et al. (2004),
@@ -951,6 +999,7 @@ each refresh.
 | Port 5000 busy | Change `server.port`, restart both units |
 | `database is locked` | Only one writer is expected (sampler); WAL is enabled; check for a stray second sampler |
 | Empty chart | Wait for ≥1 sample; `/api/series?hours=6` should return non-empty `ts` |
+| All species show `0.0` while FGPI is `moderate`/`high` | Not a failure: the air is below every `RH_min` (65–85 %RH). Check mean RH in `readings`; see [the 0.0 scenario](#scenario-every-suitability-reads-00-and-why-that-is-not-a-bug) |
 | Services fail after reboot | `journalctl -u fungi-server -b`; confirm venv path and `WorkingDirectory` in the unit |
 | BT URL unreachable | `ip addr show bnep0`; confirm Flask is on `0.0.0.0`; check `ufw`/firewall |
 
