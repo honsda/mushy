@@ -6,7 +6,8 @@ Flask never serves a half-written PNG while the sampler refreshes data.
 
 `render_png` keeps its spec signature (FGPI only). `render_layer_png` draws any
 registered layer and, when `sites` is supplied, labels each sensor site with its
-node id, FGPI score and dominant predicted species.
+node id, FGPI score and dominant predicted species (or `none` when every
+curve is below its humidity floor).
 """
 
 from __future__ import annotations

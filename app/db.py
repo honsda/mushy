@@ -342,7 +342,7 @@ def sample_locations(seconds: int = 21600) -> list[dict]:
     with connection() as conn:
         rows = conn.execute(
             """
-            SELECT r.x, r.y, r.node_id, f.fgpi, f.risk_class, s.species
+            SELECT r.x, r.y, r.node_id, f.fgpi, f.risk_class, s.species, s.suitability
             FROM fgpi f
             JOIN readings r ON r.id = f.reading_id
             LEFT JOIN species_predictions s ON s.fgpi_id = f.id AND s.rank = 1

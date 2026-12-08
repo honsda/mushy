@@ -83,6 +83,26 @@ def _short_species(name: str) -> str:
     return cleaned
 
 
+def site_label(row: dict) -> str:
+    """Three-line map label: node, FGPI risk, dominant species or `none`.
+
+    A rank-1 species at `suitability == 0.0` means every curve is below its
+    humidity floor; naming it there would read as an identification the data
+    does not support, so the third line says `none` instead.
+    """
+    try:
+        suitability = float(row.get("suitability") or 0.0)
+    except (TypeError, ValueError):
+        suitability = 0.0
+    if row.get("species") and suitability > 0.0:
+        species = _short_species(str(row["species"]))
+    else:
+        species = "none"
+    node = str(row.get("node_id") or "node")[:12]
+    fgpi = float(row.get("fgpi") or 0.0)
+    return f"{node}\nFGPI {fgpi:.0f} {row.get('risk_class') or ''}\n{species}"
+
+
 def _parse_ts(value, default: int) -> int:
     """Accept epoch seconds or an ISO-ish date/datetime; fall back silently."""
     if value is None or value == "":
@@ -289,15 +309,14 @@ def create_app(config_path: str | None = None) -> Flask:
         """Label each measured site with node id, FGPI and predicted species.
 
         Only real samples are labelled; interpolated cells stay unannotated so
-        the map never implies a species identification between sensors.
+        the map never implies a species identification between sensors. When the
+        top prediction is 0.0 the label says `none` (see `site_label`).
         """
         sites: list[dict] = []
         for row in db.sample_locations(int(float(cfg["spatial"].get("window_hours", 6)) * 3600)):
-            species = _short_species(str(row.get("species") or ""))
-            fgpi = float(row.get("fgpi") or 0.0)
-            node = str(row.get("node_id") or "node")[:12]
-            label = f"{node}\nFGPI {fgpi:.0f} {row.get('risk_class') or ''}\n{species}"
-            sites.append({"x": row["x"], "y": row["y"], "label": label})
+            sites.append(
+                {"x": row["x"], "y": row["y"], "label": site_label(row)}
+            )
         return sites
 
     def _map_points(field: str, window: int) -> list[tuple[float, float, float]]:

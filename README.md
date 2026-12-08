@@ -406,7 +406,8 @@ domain:
 | `lux` | log10(1+lux) | log scale, because indoor light spans orders of magnitude |
 
 Every map labels each measured site with `node_id`, its FGPI/risk class and the
-top predicted species. Only measured sites are labelled; interpolated cells are
+top predicted species, or `none` when every curve is below its humidity floor.
+Only measured sites are labelled; interpolated cells are
 never given a species name, so the map cannot be read as an identification at a
 location with no sensor. Lux is growth-neutral in FGPI (`f_L = 1.0`) and is
 shown for context only.
@@ -459,7 +460,9 @@ Single page, `max-w-6xl`, responsive `grid-cols-1 md:grid-cols-3`:
 - **Species forecast** — ranked top-5, predicted-suitability progress bars.
 - **Map panel** — Matplotlib PNG with a **layer dropdown** (FGPI / Temperature /
   Humidity / Light). Each measured site is annotated with its node id, FGPI
-  score, risk class and top predicted species. Axes, title and colourbar are
+  score, risk class and top predicted species (or `none` at 0.0 suitability,
+  so a dry site never advertises a species it does not support). Axes, title
+  and colourbar are
   baked into the PNG.
 - **Time series** — uPlot line chart of FGPI and RH over the last 6 h.
 
@@ -617,7 +620,9 @@ curve table (65–70 %RH) yields exactly zero for all tracked species, and all
 five rows carry `confidence: low` (the `on_edge` rule, since a membership
 under 0.10 is a guess). A deployment that has logged weeks of 40–70 %RH air
 will therefore have ~0 non-zero rows in `species_predictions` — correct
-output, not a stalled model.
+output, not a stalled model. The same rule applies on the map: a site whose
+top prediction is 0.0 is annotated `none`, never a species name at zero
+suitability.
 
 How to tell this apart from a real breakage:
 
